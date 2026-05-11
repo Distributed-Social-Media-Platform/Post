@@ -1,0 +1,140 @@
+name: CI/CD — Post Service
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  AWS_REGION:     us-east-1
+  ECR_REPOSITORY: post-service
+  EKS_CLUSTER:    social-platform-cluster
+  IMAGE_TAG:      ${{ github.sha }}
+
+jobs:
+  # ── 1. Test ─────────────────────────────────────────────────────────────────
+  test:
+    name: Unit & Integration Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB:       postdb_test
+          POSTGRES_USER:     postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      NODE_ENV:    test
+      DB_HOST:     localhost
+      DB_PORT:     5432
+      DB_NAME:     postdb_test
+      DB_USER:     postgres
+      DB_PASSWORD: postgres
+      # No real SQS needed in tests — sqs.js skips publish when QUEUE_URL unset
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run migrations
+        run: psql postgresql://postgres:postgres@localhost:5432/postdb_test -f migrations/001_init.sql
+
+      - name: Run tests
+        run: npm test
+
+  # ── 2. Build & Push ─────────────────────────────────────────────────────────
+  build-push:
+    name: Build & Push to ECR
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write   # Required for OIDC auth to AWS
+      contents: read
+
+    outputs:
+      image: ${{ steps.build-image.outputs.image }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region:     ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag, and push image
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+        run: |
+          IMAGE=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker build -t $IMAGE .
+          docker push $IMAGE
+          # Also tag :latest for convenience
+          docker tag $IMAGE $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          echo "image=$IMAGE" >> $GITHUB_OUTPUT
+
+  # ── 3. Deploy to EKS ────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to EKS
+    needs: build-push
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region:     ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig for EKS
+        run: |
+          aws eks update-kubeconfig \
+            --region $AWS_REGION \
+            --name   $EKS_CLUSTER
+
+      - name: Deploy new image to EKS
+        run: |
+          kubectl set image deployment/post-service \
+            post-service=${{ needs.build-push.outputs.image }} \
+            -n social-platform
+
+      - name: Wait for rollout to complete
+        run: |
+          kubectl rollout status deployment/post-service \
+            -n social-platform \
+            --timeout=120s
+
+      - name: Verify health
+        run: |
+          kubectl get pods -n social-platform -l app=post-service
