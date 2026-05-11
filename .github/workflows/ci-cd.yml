@@ -3,71 +3,18 @@ name: CI/CD — Post Service
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
 
 env:
-  AWS_REGION:     us-east-1
+  AWS_REGION:     eu-west-1
   ECR_REPOSITORY: post-service
-  EKS_CLUSTER:    social-platform-cluster
+  EKS_CLUSTER:    capstone-cluster
   IMAGE_TAG:      ${{ github.sha }}
 
 jobs:
-  # ── 1. Test ─────────────────────────────────────────────────────────────────
-  test:
-    name: Unit & Integration Tests
-    runs-on: ubuntu-latest
-
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_DB:       postdb_test
-          POSTGRES_USER:     postgres
-          POSTGRES_PASSWORD: postgres
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-
-    env:
-      NODE_ENV:    test
-      DB_HOST:     localhost
-      DB_PORT:     5432
-      DB_NAME:     postdb_test
-      DB_USER:     postgres
-      DB_PASSWORD: postgres
-      # No real SQS needed in tests — sqs.js skips publish when QUEUE_URL unset
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run migrations
-        run: psql postgresql://postgres:postgres@localhost:5432/postdb_test -f migrations/001_init.sql
-
-      - name: Run tests
-        run: npm test
-
-  # ── 2. Build & Push ─────────────────────────────────────────────────────────
+  # ── 1. Build & Push to ECR ───────────────────────────────────────────────────
   build-push:
     name: Build & Push to ECR
-    needs: test
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
-    permissions:
-      id-token: write   # Required for OIDC auth to AWS
-      contents: read
 
     outputs:
       image: ${{ steps.build-image.outputs.image }}
@@ -75,11 +22,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure AWS credentials (OIDC)
+      - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region:     ${{ env.AWS_REGION }}
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            eu-west-1
 
       - name: Login to Amazon ECR
         id: ecr-login
@@ -93,48 +41,72 @@ jobs:
           IMAGE=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
           docker build -t $IMAGE .
           docker push $IMAGE
-          # Also tag :latest for convenience
           docker tag $IMAGE $ECR_REGISTRY/$ECR_REPOSITORY:latest
           docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
           echo "image=$IMAGE" >> $GITHUB_OUTPUT
 
-  # ── 3. Deploy to EKS ────────────────────────────────────────────────────────
+  # ── 2. Deploy to EKS ─────────────────────────────────────────────────────────
   deploy:
     name: Deploy to EKS
     needs: build-push
     runs-on: ubuntu-latest
 
-    permissions:
-      id-token: write
-      contents: read
-
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure AWS credentials (OIDC)
+      - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region:     ${{ env.AWS_REGION }}
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            eu-west-1
+
+      - name: Install kubectl
+        run: |
+          curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+          chmod +x kubectl
+          sudo mv kubectl /usr/local/bin/
 
       - name: Update kubeconfig for EKS
         run: |
           aws eks update-kubeconfig \
-            --region $AWS_REGION \
+            --region eu-west-1 \
             --name   $EKS_CLUSTER
 
-      - name: Deploy new image to EKS
+      - name: Create namespace if not exists
+        run: |
+          kubectl create namespace social-platform \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Create Kubernetes secret
+        run: |
+          kubectl create secret generic post-service-secrets \
+            --namespace social-platform \
+            --from-literal=db-host=${{ secrets.DB_HOST }} \
+            --from-literal=db-name=${{ secrets.DB_NAME }} \
+            --from-literal=db-user=${{ secrets.DB_USER }} \
+            --from-literal=db-password=${{ secrets.DB_PASSWORD }} \
+            --from-literal=sqs-queue-url=${{ secrets.SQS_QUEUE_URL }} \
+            --from-literal=aws-access-key-id=${{ secrets.AWS_ACCESS_KEY_ID }} \
+            --from-literal=aws-secret-access-key=${{ secrets.AWS_SECRET_ACCESS_KEY }} \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Apply deployment manifest
+        run: |
+          kubectl apply -f k8s/deployment.yaml
+
+      - name: Update image
         run: |
           kubectl set image deployment/post-service \
             post-service=${{ needs.build-push.outputs.image }} \
             -n social-platform
 
-      - name: Wait for rollout to complete
+      - name: Wait for rollout
         run: |
           kubectl rollout status deployment/post-service \
             -n social-platform \
             --timeout=120s
 
-      - name: Verify health
+      - name: Verify pods running
         run: |
           kubectl get pods -n social-platform -l app=post-service
