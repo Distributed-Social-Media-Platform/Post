@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: post-service
-  namespace: social-platform
+  namespace: default
   labels:
     app: post-service
 spec:
@@ -93,7 +93,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: post-service
-  namespace: social-platform
+  namespace: default
 spec:
   selector:
     app: post-service

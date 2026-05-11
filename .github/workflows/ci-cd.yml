@@ -11,7 +11,6 @@ env:
   IMAGE_TAG:      ${{ github.sha }}
 
 jobs:
-  # ── 1. Build & Push to ECR ───────────────────────────────────────────────────
   build-push:
     name: Build & Push to ECR
     runs-on: ubuntu-latest
@@ -45,7 +44,6 @@ jobs:
           docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
           echo "image=$IMAGE" >> $GITHUB_OUTPUT
 
-  # ── 2. Deploy to EKS ─────────────────────────────────────────────────────────
   deploy:
     name: Deploy to EKS
     needs: build-push
@@ -73,15 +71,10 @@ jobs:
             --region eu-west-1 \
             --name   $EKS_CLUSTER
 
-      - name: Create namespace if not exists
-        run: |
-          kubectl create namespace social-platform \
-            --dry-run=client -o yaml | kubectl apply -f -
-
-      - name: Create Kubernetes secret
+      - name: Create Kubernetes secret in default namespace
         run: |
           kubectl create secret generic post-service-secrets \
-            --namespace social-platform \
+            --namespace default \
             --from-literal=db-host=${{ secrets.DB_HOST }} \
             --from-literal=db-name=${{ secrets.DB_NAME }} \
             --from-literal=db-user=${{ secrets.DB_USER }} \
@@ -99,14 +92,14 @@ jobs:
         run: |
           kubectl set image deployment/post-service \
             post-service=${{ needs.build-push.outputs.image }} \
-            -n social-platform
+            -n default
 
       - name: Wait for rollout
         run: |
           kubectl rollout status deployment/post-service \
-            -n social-platform \
+            -n default \
             --timeout=120s
 
       - name: Verify pods running
         run: |
-          kubectl get pods -n social-platform -l app=post-service
+          kubectl get pods -n default -l app=post-service
