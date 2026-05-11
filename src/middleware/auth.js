@@ -1,6 +1,6 @@
 const axios = require('axios');
 
-const AUTH_SERVICE_URL = process.env.AUTH_SERVICE_URL || 'http://auth-service:3000';
+const AUTH_SERVICE_URL = process.env.AUTH_SERVICE_URL || 'http://auth-service';
 
 async function authenticate(req, res, next) {
   const authHeader = req.headers['authorization'];
@@ -16,7 +16,12 @@ async function authenticate(req, res, next) {
       timeout: 3000,
     });
 
-    req.user = data;
+    // Auth service returns user_id (snake_case) — map to userId (camelCase)
+    req.user = {
+      userId: data.user_id || data.userId || data.id,
+      email:  data.email,
+    };
+
     next();
   } catch (err) {
     const status = err.response?.status || 502;
@@ -28,8 +33,3 @@ async function authenticate(req, res, next) {
 }
 
 module.exports = { authenticate };
-// async function authenticate(req, res, next) {
-//   req.user = { userId: '00000000-0000-0000-0000-000000000001' };
-//   next();
-// }
-// module.exports = { authenticate };
