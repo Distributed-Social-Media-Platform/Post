@@ -1,138 +1,112 @@
----
-# ── Namespace ─────────────────────────────────────────────────────────────────
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: social-platform
+name: CI/CD — Post Service
 
----
-# ── Deployment ────────────────────────────────────────────────────────────────
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: post-service
-  namespace: social-platform
-  labels:
-    app: post-service
-spec:
-  replicas: 2          # As required by the spec; HPA can scale further
-  selector:
-    matchLabels:
-      app: post-service
-  strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 0   # Zero-downtime: bring new pods up before killing old
-      maxSurge:       1
-  template:
-    metadata:
-      labels:
-        app: post-service
-    spec:
-      # Allow Pods to call SQS via an IAM Role for Service Accounts (IRSA)
-      serviceAccountName: post-service-sa
+on:
+  push:
+    branches: [main]
 
-      containers:
-        - name: post-service
-          image: <ECR_ACCOUNT_ID>.dkr.ecr.us-east-1.amazonaws.com/post-service:latest
-          # ↑ GitHub Actions will replace :latest with the exact SHA tag on deploy
+env:
+  AWS_REGION:     eu-west-1        # hardcoded — not sensitive
+  ECR_REPOSITORY: post-service     # hardcoded — not sensitive
+  EKS_CLUSTER:    capstone-cluster # hardcoded — not sensitive
+  IMAGE_TAG:      ${{ github.sha }}
 
-          ports:
-            - containerPort: 3001
+jobs:
+  # ── 1. Build & Push to ECR ───────────────────────────────────────────────────
+  build-push:
+    name: Build & Push to ECR
+    runs-on: ubuntu-latest
 
-          env:
-            - name: PORT
-              value: "3001"
-            - name: NODE_ENV
-              value: "production"
-            - name: AUTH_SERVICE_URL
-              value: "http://auth-service:3000"
-            - name: AWS_REGION
-              value: "us-east-1"
+    outputs:
+      image: ${{ steps.build-image.outputs.image }}
 
-            # Sensitive values come from Kubernetes Secrets (created separately)
-            - name: DB_HOST
-              valueFrom:
-                secretKeyRef:
-                  name: post-service-secrets
-                  key: db-host
-            - name: DB_NAME
-              valueFrom:
-                secretKeyRef:
-                  name: post-service-secrets
-                  key: db-name
-            - name: DB_USER
-              valueFrom:
-                secretKeyRef:
-                  name: post-service-secrets
-                  key: db-user
-            - name: DB_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: post-service-secrets
-                  key: db-password
-            - name: SQS_QUEUE_URL
-              valueFrom:
-                secretKeyRef:
-                  name: post-service-secrets
-                  key: sqs-queue-url
+    steps:
+      - uses: actions/checkout@v4
 
-          readinessProbe:
-            httpGet:
-              path: /health
-              port: 3001
-            initialDelaySeconds: 10
-            periodSeconds: 10
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            eu-west-1
 
-          livenessProbe:
-            httpGet:
-              path: /health
-              port: 3001
-            initialDelaySeconds: 20
-            periodSeconds: 20
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
 
-          resources:
-            requests:
-              cpu:    "100m"
-              memory: "128Mi"
-            limits:
-              cpu:    "500m"
-              memory: "256Mi"
+      - name: Build, tag, and push image
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+        run: |
+          IMAGE=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker build -t $IMAGE .
+          docker push $IMAGE
+          docker tag $IMAGE $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          echo "image=$IMAGE" >> $GITHUB_OUTPUT
 
----
-# ── Service (ClusterIP) ───────────────────────────────────────────────────────
-# Other services in the cluster reach Post Service at http://post-service:3001
-apiVersion: v1
-kind: Service
-metadata:
-  name: post-service
-  namespace: social-platform
-spec:
-  selector:
-    app: post-service
-  ports:
-    - port: 3001
-      targetPort: 3001
-  type: ClusterIP
+  # ── 2. Deploy to EKS ─────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to EKS
+    needs: build-push
+    runs-on: ubuntu-latest
 
----
-# ── HorizontalPodAutoscaler (bonus) ──────────────────────────────────────────
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: post-service-hpa
-  namespace: social-platform
-spec:
-  scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: post-service
-  minReplicas: 2
-  maxReplicas: 8
-  metrics:
-    - type: Resource
-      resource:
-        name: cpu
-        target:
-          type:               Utilization
-          averageUtilization: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            eu-west-1
+
+      - name: Install kubectl
+        run: |
+          curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+          chmod +x kubectl
+          sudo mv kubectl /usr/local/bin/
+
+      - name: Update kubeconfig for EKS
+        run: |
+          aws eks update-kubeconfig \
+            --region eu-west-1 \
+            --name   $EKS_CLUSTER
+
+      - name: Create namespace if not exists
+        run: |
+          kubectl create namespace social-platform \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Create Kubernetes secret from GitHub secrets
+        run: |
+          kubectl create secret generic post-service-secrets \
+            --namespace social-platform \
+            --from-literal=db-host=${{ secrets.DB_HOST }} \
+            --from-literal=db-name=${{ secrets.DB_NAME }} \
+            --from-literal=db-user=${{ secrets.DB_USER }} \
+            --from-literal=db-password=${{ secrets.DB_PASSWORD }} \
+            --from-literal=sqs-queue-url=${{ secrets.SQS_QUEUE_URL }} \
+            --from-literal=aws-access-key-id=${{ secrets.AWS_ACCESS_KEY_ID }} \
+            --from-literal=aws-secret-access-key=${{ secrets.AWS_SECRET_ACCESS_KEY }} \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Apply deployment manifest
+        run: |
+          kubectl apply -f k8s/deployment.yaml
+
+      - name: Update image in deployment
+        run: |
+          kubectl set image deployment/post-service \
+            post-service=${{ needs.build-push.outputs.image }} \
+            -n social-platform
+
+      - name: Wait for rollout
+        run: |
+          kubectl rollout status deployment/post-service \
+            -n social-platform \
+            --timeout=120s
+
+      - name: Verify pods running
+        run: |
+          kubectl get pods -n social-platform -l app=post-service
