@@ -88,16 +88,3 @@ spec:
             limits:
               cpu: "500m"
               memory: "256Mi"
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: post-service
-  namespace: default
-spec:
-  selector:
-    app: post-service
-  ports:
-    - port: 3001
-      targetPort: 3001
-  type: ClusterIP
