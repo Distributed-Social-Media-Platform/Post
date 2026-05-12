@@ -3,10 +3,6 @@ const { pool } = require('../db');
 const { publishEvent } = require('../sqs');
 const { authenticate } = require('../middleware/auth');
 
-// ── POST /posts ───────────────────────────────────────────────────────────────
-// Create a new post (requires JWT).
-// After writing to Postgres we fire-and-forget a POST_CREATED event to SQS.
-// The Feed Service consumes this event and fans out the post to every follower's feed.
 router.post('/', authenticate, async (req, res) => {
   const { content, mediaUrl } = req.body;
   const { userId } = req.user;
@@ -17,6 +13,7 @@ router.post('/', authenticate, async (req, res) => {
 
   const client = await pool.connect();
   try {
+    // Step 1 — save post to RDS
     const { rows } = await client.query(
       `INSERT INTO posts (user_id, content, media_url)
        VALUES ($1, $2, $3)
@@ -26,7 +23,15 @@ router.post('/', authenticate, async (req, res) => {
 
     const post = rows[0];
 
-    // Publish to SQS — non-blocking; failure is logged, not propagated
+    // Step 2 — fetch followers of the author
+    const { rows: followRows } = await client.query(
+      `SELECT follower_id FROM follows WHERE followee_id = $1`,
+      [userId],
+    );
+
+    const followers = followRows.map(r => r.follower_id);
+
+    // Step 3 — publish to SQS with followers included
     publishEvent({
       type:      'POST_CREATED',
       actorId:   userId,
@@ -35,6 +40,7 @@ router.post('/', authenticate, async (req, res) => {
       content:   post.content,
       mediaUrl:  post.media_url,
       timestamp: post.created_at.toISOString(),
+      followers, // ← included directly in the event
     });
 
     return res.status(201).json(post);
@@ -46,9 +52,6 @@ router.post('/', authenticate, async (req, res) => {
   }
 });
 
-// ── GET /posts/:userId ────────────────────────────────────────────────────────
-// Returns all posts for a given user, newest first.
-// Public endpoint — no JWT required (consumers such as the Feed Service call this).
 router.get('/:userId', async (req, res) => {
   const { userId } = req.params;
   const limit  = Math.min(parseInt(req.query.limit  || '20'), 100);
