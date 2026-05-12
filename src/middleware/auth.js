@@ -2,12 +2,6 @@ const axios = require('axios');
 
 const AUTH_SERVICE_URL = process.env.AUTH_SERVICE_URL || 'http://auth-service';
 
-// Converts integer id to a deterministic UUID-like format
-// e.g. 3 → "00000000-0000-0000-0000-000000000003"
-function toUUID(id) {
-  return `00000000-0000-0000-0000-${String(id).padStart(12, '0')}`;
-}
-
 async function authenticate(req, res, next) {
   const authHeader = req.headers['authorization'];
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -22,10 +16,8 @@ async function authenticate(req, res, next) {
       timeout: 3000,
     });
 
-    const rawId = data.user_id || data.userId || data.id;
-
     req.user = {
-      userId: toUUID(rawId),
+      userId: data.user_id || data.userId || data.id,
       email:  data.email,
     };
 
